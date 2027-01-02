@@ -1,0 +1,45 @@
+From 7c26572fbdc57fc9a858e12c32c82ba3be761396 Mon Sep 17 00:00:00 2001
+From: Ruud Seydel <468526+ruuts@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 17:01:35 +0100
+Subject: [PATCH] muse_glimmer hip: reserve vision tower scratch VRAM before KV
+ pool grow()
+
+---
+ zig/src/families/muse_glimmer/hip/native.zig | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 21ca72175..17dcbc185 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -93,9 +93,14 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+         break :blk vision.Tower.open(gpa, io, &e.driver, e.stream, dir, .@"packed") catch |err| return refuse(a, problem, "--vision: cannot load Muse Glimmer's image tower on HIP: {s}", .{explainVision(err) orelse @errorName(err)});
+     } else null;
+     errdefer if (tower) |t| t.deinit();
+-    // two prompts' image rows at once beside the pages (Lane.vis), freed as each prefills
++    // two prompts' image rows at once beside the pages (Lane.vis), plus the tower's worst-case single-image scratch so large images never OOM VRAM after grow().
+     const image_rows: usize = if (o.vision) |vo| 2 * @as(usize, vo.image_tokens) * @import("muse_glimmer_config").hidden * 2 else 0;
+-    e.size(.{ .window = o.window, .streams = o.streams, .chunk = want_chunk, .fixed = o.fixed, .narrow = !dev.policy.prefill_step_set, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare + image_rows, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot fit Muse Glimmer's caches on HIP: {s}", .{@errorName(err)});
++    const vision_scratch: usize = if (tower) |t| blk: {
++        const max_tok: u64 = @min(t.c.max_image_tokens, o.vision.?.image_tokens);
++        break :blk @intCast(vision.Scratch.of(&t.c, max_tok * 4).bytes);
++    } else 0;
++    const vision_keep: usize = image_rows + vision_scratch;
++    e.size(.{ .window = o.window, .streams = o.streams, .chunk = want_chunk, .fixed = o.fixed, .narrow = !dev.policy.prefill_step_set, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare + vision_keep, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot fit Muse Glimmer's caches on HIP: {s}", .{@errorName(err)});
+     const taps: ?*mdraft.Taps = if (dc) |x| mdraft.Taps.init(gpa, io, e, dir, x.tapLayers()) catch |err| return refuse(a, problem, "cannot make the drafter's tap rings: {s}", .{@errorName(err)}) else null;
+     errdefer if (taps) |t| t.deinit();
+     if (taps) |t| e.taps = t.sink();
+@@ -106,8 +111,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+     errdefer if (d) |x| x.deinit();
+     if (d) |x| try x.reserve(e.streams());
+     if (d) |x| try x.timeHolds();
+-    // the drafter's estimate sized the pages; what it measurably left beside the images' rows and the cache grows them
+-    _ = e.grow(image_rows) catch |err| std.log.warn("muse_glimmer hip: the global pages stay as sized ({s})", .{@errorName(err)});
++    // the drafter's estimate sized the pages; what it measurably left beside the images' rows, tower scratch and the cache grows them
++    _ = e.grow(vision_keep) catch |err| std.log.warn("muse_glimmer hip: the global pages stay as sized ({s})", .{@errorName(err)});
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+     own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };
+-- 
+2.56.1
+

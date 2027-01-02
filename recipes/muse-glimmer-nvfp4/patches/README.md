@@ -1,6 +1,6 @@
 # Unified TensorFold Patch Series (`release-v3` + Cold-Start & Consistency)
 
-This directory holds the 162 linear `git format-patch` patches exported on top of the
+This directory holds the 163 linear `git format-patch` patches exported on top of the
 `muse-glimmer/cold-start-consistency` TensorFold branch (`4417d63e1fd712b5412322a6defa20506d867d23`,
 built cleanly on top of `muse-glimmer/release-v3` `059f31416041dbd3345baa8ebc8daa8bdd32d9f2`).
 Both `[engine.cuda]` (`gb10x1`, `sm_121`) and `[engine.hip]` (`r9700x1`, `gfx1201`) apply
@@ -8,12 +8,14 @@ this single series onto the same pinned upstream base.
 
 - **Upstream repository:** `https://github.com/ashhart/TensorFold.git`
 - **Pinned base commit:** `c7c270d1652f30851310bdcef40ce1abda8afd3b`
-- **Patch count:** `162` (`0001`–`0162`)
-- **Verified tree SHA:** `c36a4eab611cdaa0c53b53aebe3221ede42aaa84`
+- **Patch count:** `163` (`0001`–`0163`)
+- **Verified tree SHA:** `e184e0453214e72705b9b9d3c601305c65fb8917`
 
 ## Highlights
 
-1. **HIP Split-Round `xsc` Stride Fix (`0162`):**
+1. **HIP Vision Tower Scratch VRAM Reserve (`0163`):**
+   - `0163`: Accounts for the vision tower's worst-case single-image scratch (`vision.Scratch.of(&t.c, max_tok * 4).bytes`, `~1.26 GiB` at `max_image_tokens = 4096`) alongside `image_rows` (`Lane.vis`) in `zig/src/families/muse_glimmer/hip/native.zig` before `e.size()` and `e.grow()`. Previously `e.grow(image_rows)` consumed all free VRAM down to ~`1.06 GiB`, causing `HipFailed` VRAM OOM crashes when encoding full-resolution images (e.g., `2000x1779` JPEG hitting `4,096` visual tokens). Preserves `~2.42 GiB` free VRAM (`701,824` shared `i8_wht` KV tokens on 32 GB R9700).
+2. **HIP Split-Round `xsc` Stride Fix (`0162`):**
    - `0162`: Adds an explicit `xsc_ld` leading dimension (with bounds guards across `mergeQ8For`, `decodeQ8`/`verifyQ8`, and `decodeQ8Qk`/`verifyQ8Qk`) to `MergeQ8Args` and `DecodeQ8Args` so `merge256_q8`, `store_q8_1chunk`, `decode_4c_q8`, `decode_pc5_q8_qk`, and `decode_4c_q8_qk` write `o_proj`'s transposed `[16][xsc_ld]` FP8 activation scales with the full-round row stride (`n_rows`) during split rounds (`e.round.split = true`, `rows * max_chunks > 32,768`) instead of the part row count (`p.r1 - p.r0`), fixes `engine.zig`'s split-part `d.xsc` offset to `+ p.r0 * 4`, and adds split-round contract regression tests for `mergeQ8For`, `decodeQ8`, and `verifyQ8`. Restores 100% bit-exact `draft=true == draft=false` output past 32K context on R9700 (`0 B` spills across all Q8 kernels).
 2. **Cold-Start Speedup & 210W/300W Calibration Consistency (`0160`–`0161`):**
    - `0160` (`f5d15c5b0c`): Lazy header-only checkpoint opening (`openModelLazy` / `openModelLazyPrefixes`) and multi-threaded positional `pread` (`readParallel`) replacing `mmap` page-fault and `munmap`/TLB-shootdown storms. Adds double-buffered pinned host staging + async H2D + GPU NVFP4 packing and column-absmax kernels (`mg_nvfp4_col_amax` / `mg_nvfp4_col_amax_g128`) on HIP, reusable pinned `HostStage` + GPU MXFP8/NVFP4 vision weight decode kernels (`tf_mgv_mxfp8` / `tf_mgv_nvfp4`) on CUDA, zero-mmap DFlash-2 drafter loading, and anchor-based verify calibration. Cuts cold ready time from `191.5s -> 9.4s` (`20.4x`) / warm `201.0s -> 5.4s` (`37.5x`) on R9700 and `54.7s -> 18.2s` (`3.0x`) / warm `51.5s -> 10.9s` (`4.7x`) on DGX Spark with bit-identical outputs.
@@ -42,5 +44,5 @@ git clone --filter=blob:none https://github.com/ashhart/TensorFold.git tf-check
 git -C tf-check checkout --detach c7c270d1652f30851310bdcef40ce1abda8afd3b
 git -C tf-check am --whitespace=nowarn /path/to/recipes/muse-glimmer-nvfp4/patches/*.patch
 git -C tf-check rev-parse HEAD^{tree}
-# Expected: c36a4eab611cdaa0c53b53aebe3221ede42aaa84
+# Expected: e184e0453214e72705b9b9d3c601305c65fb8917
 ```
