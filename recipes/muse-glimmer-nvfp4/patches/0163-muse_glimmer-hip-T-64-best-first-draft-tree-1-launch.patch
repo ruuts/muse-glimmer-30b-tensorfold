@@ -1,4 +1,4 @@
-From 7aecc8c6225824ae57b5d9deb24af7e9d79f2085 Mon Sep 17 00:00:00 2001
+From 25425cbb2f856369f2c3e74eb1878c392b5a1dd6 Mon Sep 17 00:00:00 2001
 From: Ruud Seydel <468526+ruuts@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 16:37:18 +0100
 Subject: [PATCH] muse_glimmer hip: T=64 best-first draft tree, 1-launch KV
@@ -11,6 +11,7 @@ Add bit-exact T=64 best-first draft tree verification, 1-launch GPU KV compactio
 - Zero-boot-overhead 17..64 window calibration: keep lone anchors at 1..16 (and 16-row warmup) matching main, deriving 32/64 lone window costs from the already-timed shared 16/32/64 anchors (0 extra GPU runs at boot), with width-scaled windowAnchorSuspicious.
 - Restore granted_depth / payHoldsForAt pricing at x16 (chances = true, slack = tree_nodes), honor planner-budgeted it.depth in select_pool on shared rounds, keep full absorb launch limit (256 rows) and batched contiguous tap gathers on mixed non-prefix tree batches, revert shortlist head_rows to 81920, and cap lone tree growth at 15 nodes on long contexts (>= 8K) so post-restore Round #1 uses 1 verify group with fused QK.
 ---
+ zig/build/hip.zig                             |   2 +-
  zig/kernels/hip/muse_glimmer/attention.hpp    | 303 +++++++++++++++---
  .../hip/muse_glimmer/attention_abi.hpp        |   8 +
  .../hip/muse_glimmer/attention_merge_q8.hpp   |  12 +-
@@ -37,16 +38,30 @@ Add bit-exact T=64 best-first draft tree verification, 1-launch GPU KV compactio
  zig/src/hip_serve/costs.zig                   |  29 +-
  zig/src/hip_serve/draft/absorb.zig            |   8 +-
  zig/src/hip_serve/draft/context.zig           |   6 +-
- zig/src/hip_serve/draft/draft.zig             |  22 +-
+ zig/src/hip_serve/draft/draft.zig             |  34 +-
  zig/src/hip_serve/draft/frame.zig             |  40 +--
  zig/src/hip_serve/draft/select_pool.zig       |  64 +++-
+ zig/src/hip_serve/draft/tree_test.zig         |  78 +++++
  zig/tests/hip/contract_mg_attn.zig            |  88 ++++-
  zig/tests/hip/contract_mg_attn_ref.zig        | 266 ++++++++++++++-
  zig/tests/hip/contract_muse_glimmer.zig       |  12 +
  .../hip/contract_muse_glimmer_compact.zig     | 259 +++++++++++++++
- 33 files changed, 2063 insertions(+), 406 deletions(-)
+ 35 files changed, 2153 insertions(+), 408 deletions(-)
  create mode 100644 zig/tests/hip/contract_muse_glimmer_compact.zig
 
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index 86737e8e8..28aae679e 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -235,7 +235,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+     test_step.dependOn(&qwen3_host.step);
+     b.step("test-qwen3-hip-host", "Qwen3 dense config, checkpoint prefix and lm_head rows on the CPU").dependOn(&qwen3_host.step);
+     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.serve })).step);
+-    const draft_tree_host = b.addRunArtifact(b.addTest(.{ .root_module = host.serve, .filters = &.{ "treeFn and chancesFn", "fixedStepMs", "context.stage honors max_depth", "Draft.treeNodesFor" } }));
++    const draft_tree_host = b.addRunArtifact(b.addTest(.{ .root_module = host.serve, .filters = &.{ "treeFn and chancesFn", "applyGpuChain", "canGpuChain", "fixedStepMs", "context.stage honors max_depth", "Draft.treeNodesFor" } }));
+     draft_tree_host.has_side_effects = true;
+     b.step("test-hip-draft-tree-host", "HIP DFlash2 tree callbacks, depth and strict control parsing without devices").dependOn(&draft_tree_host.step);
+     const parse_host = b.addRunArtifact(b.addTest(.{ .root_module = host.parse }));
 diff --git a/zig/kernels/hip/muse_glimmer/attention.hpp b/zig/kernels/hip/muse_glimmer/attention.hpp
 index 90c93b4a7..a7927ac1a 100644
 --- a/zig/kernels/hip/muse_glimmer/attention.hpp
@@ -3033,7 +3048,7 @@ index d28b11a9c..4024e4c7a 100644
  
      /// The context emptied, its ring kept.
 diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
-index 446a643ad..5d5c781b8 100644
+index 446a643ad..a08112d72 100644
 --- a/zig/src/hip_serve/draft/draft.zig
 +++ b/zig/src/hip_serve/draft/draft.zig
 @@ -103,9 +103,10 @@ pub const Draft = struct {
@@ -3091,7 +3106,25 @@ index 446a643ad..5d5c781b8 100644
              }
              o.ctx.grown = 0;
              const start = try absorbStart(it, d.c.n_taps * d.c.hidden * 2, dtype);
-@@ -625,8 +630,9 @@ pub const Draft = struct {
+@@ -613,7 +618,16 @@ pub const Draft = struct {
+     fn treeFn(p: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+         const d = cast(p);
+         const owned = d.streams.get(s) orelse return error.UnknownStream;
+-        if (owned.ctx.grown == 0) return null;
++        if (owned.ctx.grown == 0) {
++            if (d.tree_nodes > 0 and owned.ctx.held_n > 0 and owned.ctx.greedy) {
++                return .{
++                    .count = @intCast(owned.ctx.held_n),
++                    .tokens = try gpa.dupe(u32, owned.ctx.held[0..owned.ctx.held_n]),
++                    .parents = null,
++                };
++            }
++            return null;
++        }
+         const tokens = try gpa.dupe(u32, owned.ctx.held[0..owned.ctx.grown]);
+         errdefer gpa.free(tokens);
+         return .{ .count = @intCast(owned.ctx.grown), .tokens = tokens, .parents = try gpa.dupe(i32, owned.ctx.parents[0..owned.ctx.grown]) };
+@@ -625,8 +639,9 @@ pub const Draft = struct {
          if (owned.ctx.grown > 0) {
              if (out.len > owned.ctx.grown) return false;
              const sampled = s.sampling != null;
@@ -3102,6 +3135,14 @@ index 446a643ad..5d5c781b8 100644
              }
              return true;
          }
+@@ -680,6 +695,7 @@ fn steadySample(ctx: anytype, comptime runOnce: fn (@TypeOf(ctx)) anyerror!f64)
+ test {
+     _ = absorbs;
+     _ = select;
++    _ = select_pool;
+     _ = context;
+     _ = frame;
+     _ = shortlist;
 diff --git a/zig/src/hip_serve/draft/frame.zig b/zig/src/hip_serve/draft/frame.zig
 index 8094a1677..8668fce67 100644
 --- a/zig/src/hip_serve/draft/frame.zig
@@ -3273,6 +3314,103 @@ index ed2929305..7a87f7d6a 100644
 +    // Linear mode (tree_nodes == 0) uses GPU chain for all greedy frames.
 +    try t.expect(canGpuChain(0, .bf16, 1, 1, 20, 64, &.{greedy_hold}, &.{&c0}));
 +}
+diff --git a/zig/src/hip_serve/draft/tree_test.zig b/zig/src/hip_serve/draft/tree_test.zig
+index f29037366..5b6b80340 100644
+--- a/zig/src/hip_serve/draft/tree_test.zig
++++ b/zig/src/hip_serve/draft/tree_test.zig
+@@ -3,7 +3,9 @@ const std = @import("std");
+ const lanes = @import("lanes");
+ const draft = @import("draft.zig");
+ const context = @import("context.zig");
++const frame = @import("frame.zig");
+ const select = @import("select.zig");
++const select_pool = @import("select_pool.zig");
+ 
+ test "treeFn and chancesFn return grown tree tokens, parents, and calibrated path probabilities" {
+     const gpa = std.testing.allocator;
+@@ -61,6 +63,82 @@ test "treeFn and chancesFn return grown tree tokens, parents, and calibrated pat
+     try std.testing.expect(!try dr.chances(&s, &after));
+ }
+ 
++test "applyGpuChain round-1 depth=63 returns 15-token linear Held with valid chances and held" {
++    const gpa = std.testing.allocator;
++    var s: lanes.Stream = undefined;
++    s.sampling = null;
++
++    var owned = try gpa.create(draft.Owned);
++    defer gpa.destroy(owned);
++    owned.ctx = .{ .ring = 0x1000 };
++
++    const per: usize = 15;
++    const cl = frame.ChainOutLayout.of(1, per);
++    const buf = try gpa.alignedAlloc(u8, .@"8", cl.total);
++    defer gpa.free(buf);
++    @memset(buf, 0);
++    const ids = std.mem.bytesAsSlice(u32, buf[cl.ids..][0 .. 4 * per]);
++    const probs = std.mem.bytesAsSlice(f64, buf[cl.probs..][0 .. 8 * per]);
++    const status = std.mem.bytesAsSlice(u32, buf[cl.status..][0..4]);
++    var expect_ids: [per]u32 = undefined;
++    for (0..per) |k| {
++        expect_ids[k] = @intCast(100 + k);
++        ids[k] = expect_ids[k];
++        probs[k] = 0.9;
++    }
++    status[0] = 0;
++
++    const item: lanes.drafter.Hold = .{ .stream = &s, .pending = 1, .depth = 63, .position = 32, .sampling = null };
++    try std.testing.expect(select_pool.canGpuChain(63, .bf16, 1, 1, 20, 64, &.{item}, &.{&owned.ctx}));
++    try select_pool.applyGpuChain(buf, &.{item}, &.{&owned.ctx}, per);
++    try std.testing.expectEqual(@as(usize, 0), owned.ctx.grown);
++    try std.testing.expectEqual(@as(usize, per), owned.ctx.held_n);
++    try std.testing.expect(owned.ctx.greedy);
++    try std.testing.expectEqual(@as(u32, 1), owned.ctx.holds_done);
++
++    var d: draft.Draft = undefined;
++    d.streams = .empty;
++    defer d.streams.deinit(gpa);
++    d.landing = .{};
++    d.landing_shared = .{};
++    d.tree_nodes = 63;
++    d.c.block = 16;
++    d.step_ms = 0.5;
++    d.t.prior = &draft.default_prior;
++    d.t.act = .bf16;
++    d.frame_streams = 1;
++    d.n_costs = 0;
++    try d.streams.put(gpa, &s, owned);
++
++    const dr = d.drafter();
++    const held = (try dr.tree(&s, gpa)).?;
++    defer {
++        if (held.tokens) |t| gpa.free(t);
++        if (held.parents) |p| gpa.free(p);
++    }
++    try std.testing.expectEqual(@as(u32, per), held.count);
++    try std.testing.expect(held.parents == null);
++    try std.testing.expectEqualSlices(u32, &expect_ids, held.tokens.?);
++
++    var out_probs: [per]f64 = undefined;
++    try std.testing.expect(try dr.chances(&s, out_probs[0..held.count]));
++    var expect_reach: f64 = 1.0;
++    for (out_probs[0..held.count]) |p| {
++        expect_reach *= 0.9;
++        try std.testing.expectApproxEqAbs(expect_reach, p, 1e-12);
++    }
++
++    var got: [per]u32 = undefined;
++    try dr.held(&.{&s}, &.{got[0..held.count]});
++    try std.testing.expectEqualSlices(u32, &expect_ids, got[0..held.count]);
++
++    // Asking for the unclamped depth (63) still fails closed.
++    var too_many_probs: [63]f64 = undefined;
++    try std.testing.expect(!try dr.chances(&s, &too_many_probs));
++    var too_many_ids: [63]u32 = undefined;
++    try std.testing.expectError(error.TooFewDrafts, dr.held(&.{&s}, &.{&too_many_ids}));
++}
++
+ test "fixedStepMs divides block time across tree nodes with min_step_ms floor" {
+     try std.testing.expectApproxEqAbs(@as(f64, 4.2 / 7.0), draft.fixedStepMs(4.2, 7), 1e-12);
+     try std.testing.expectEqual(draft.min_step_ms, draft.fixedStepMs(0.0, 7));
 diff --git a/zig/tests/hip/contract_mg_attn.zig b/zig/tests/hip/contract_mg_attn.zig
 index 558124543..3ca8c6aea 100644
 --- a/zig/tests/hip/contract_mg_attn.zig

@@ -9,7 +9,7 @@ this single series onto the same pinned upstream base.
 - **Upstream repository:** `https://github.com/ashhart/TensorFold.git`
 - **Pinned base commit:** `c7c270d1652f30851310bdcef40ce1abda8afd3b`
 - **Patch count:** `163` (`0001`–`0163`)
-- **Verified tree SHA:** `9b3c00e4665cde330929432ebaf141e183eadd86`
+- **Verified tree SHA:** `e3407318ebf884b38270b4c72b5e72644a09e9a2`
 
 ## Highlights
 
@@ -44,5 +44,5 @@ git clone --filter=blob:none https://github.com/ashhart/TensorFold.git tf-check
 git -C tf-check checkout --detach c7c270d1652f30851310bdcef40ce1abda8afd3b
 git -C tf-check am --whitespace=nowarn /path/to/recipes/muse-glimmer-nvfp4/patches/*.patch
 git -C tf-check rev-parse HEAD^{tree}
-# Expected: 9b3c00e4665cde330929432ebaf141e183eadd86
+# Expected: e3407318ebf884b38270b4c72b5e72644a09e9a2
 ```
